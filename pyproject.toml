@@ -18,6 +18,7 @@ dependencies = [
     "numpy>=2.5.5",
     "obstore>=0.12.1",
     "pandas>=3.1.1",
+    "scipy>=1.18.1",
     "virtualizarr[hdf]>=2.8.0",
     "xarray>=2026.9.0",
 ]
