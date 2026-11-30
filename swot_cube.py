@@ -8,6 +8,10 @@ Layout
 - Swath grid:       latitude/longitude (pass_number, num_lines, num_pixels)
                     -- fixed per pass across cycles (see check_grid_stability.py)
 - Granule coords:   (cycle, pass_number) granule_present, filename, crid, times, bbox, ...
+- Tie points:       tie_latitude/tie_longitude (pass_number, tie_line, tie_pixel), materialized
+                    (not virtual), int32 scaled 1e-6 like the source: the swath grid every 16 lines at
+                    pixels 0, 34, 68. `update` keeps them current; `tie-points` backfills.
+                    See swot_l2_generic_geolocation.ipynb.
 
 Each (cycle, pass_number) slot holds one granule; every variable is one chunk per
 granule. Slots without a granule have no chunk references and read as fill values;
@@ -489,8 +493,124 @@ def update(repo_path: str, granules: list[Granule], message: str | None = None) 
     # 2. region-write each run of consecutive passes, located by label
     write_runs(session.store, lifted)
 
+    # 3. tie points for passes seen for the first time (the grid is fixed per pass), read from the
+    #    source files
+    rw = zarr.open_group(session.store, mode="r+")
+    _ensure_tie_arrays(rw, tie_line_index(rw["latitude"].shape[1]), np.asarray(TIE_PIXELS))
+    first = {}
+    for g in todo:
+        first.setdefault(g.pass_number, g)
+    need = _tie_todo(rw, first)
+    _store_tie_points(rw, _raw_grids_from_source([first[p] for p in need], auth))
+    if need:
+        print(f"  tie points for {len(need)} new passes")
+
     msg = message or (f"update: {len(todo)} granules"
                       + (f", new cycles {new_cycles}" if new_cycles else ""))
+    return session.commit(msg)
+
+
+# --------------------------------------------------------------------------- tie points
+
+TIE_LINE_STRIDE = 16
+TIE_PIXELS = (0, 34, 68)   # edges and nadir: the grid is almost exactly linear across track
+TIE_FILL = 2147483647      # same int32 _FillValue as the source latitude/longitude
+def tie_line_index(n_lines: int, stride: int = TIE_LINE_STRIDE) -> np.ndarray:
+    """Full-resolution line index of each tie line; the last line is always included."""
+    return np.unique(np.r_[np.arange(0, n_lines, stride), n_lines - 1])
+
+
+def _ensure_tie_arrays(root: zarr.Group, li: np.ndarray, pj: np.ndarray, overwrite: bool = False) -> None:
+    """Create the tie-point arrays if missing or laid out differently.
+
+    - tie_latitude/tie_longitude (pass_number, tie_line, tie_pixel): int32 scaled by 1e-6, the source
+      encoding, so values are exact; _FillValue for passes with no granule. One chunk each, so the
+      whole index loads in two reads.
+    - tie_line/tie_pixel: the full-resolution line/pixel index of each tie point.
+    """
+    current = ("tie_latitude" in root and root["tie_latitude"].dtype == np.int32
+               and "tie_line" in root and np.array_equal(root["tie_line"][:], li)
+               and np.array_equal(root["tie_pixel"][:], pj))
+    if current and not overwrite:
+        return
+    for old in ("tie_latitude", "tie_longitude", "tie_line", "tie_pixel",
+                "tie_line_index", "tie_pixel_index", "tie_point_interpolation"):   # incl. earlier layouts
+        if old in root:
+            del root[old]
+    n_passes = root["pass_number"].shape[0]
+    root.create_array("tie_line", data=li.astype("int32"), dimension_names=["tie_line"],
+                      attributes={"long_name": "full-resolution num_lines index of each tie line"})
+    root.create_array("tie_pixel", data=pj.astype("int32"), dimension_names=["tie_pixel"],
+                      attributes={"long_name": "full-resolution num_pixels index of each tie pixel"})
+    for name, full in (("tie_latitude", "latitude"), ("tie_longitude", "longitude")):
+        attrs = {k: v for k, v in root[full].attrs.items() if k != "comment"}
+        attrs |= {"long_name": f"{full} of the swath grid at the tie points",
+                  "comment": f"Subsample of {full} at (tie_line, tie_pixel). Bilinear interpolation of "
+                             "3-D unit vectors in (line, pixel) reproduces the grid to about 4 m; "
+                             "see swot_l2_generic_geolocation.ipynb."}
+        root.create_array(name, shape=(n_passes, len(li), len(pj)), dtype="int32", fill_value=TIE_FILL,
+                          chunks=(n_passes, len(li), len(pj)), attributes=attrs,
+                          dimension_names=["pass_number", "tie_line", "tie_pixel"])
+
+
+def _tie_todo(root: zarr.Group, passes) -> list[int]:
+    """Passes (labels) among `passes` whose tie points are not yet stored."""
+    labels = root["pass_number"][:]
+    filled = root["tie_latitude"][:, 0, 0] != TIE_FILL
+    return [int(p) for p in sorted(set(passes)) if not filled[int(np.nonzero(labels == p)[0][0])]]
+
+
+def _store_tie_points(root: zarr.Group, raw: dict[int, tuple[np.ndarray, np.ndarray]]) -> None:
+    """raw: pass label -> (latitude, longitude) as stored int32 (scale 1e-6), full resolution."""
+    if not raw:
+        return
+    labels = root["pass_number"][:]
+    li, pj = root["tie_line"][:], root["tie_pixel"][:]
+    rows = [int(np.nonzero(labels == p)[0][0]) for p in raw]
+    for k, name in enumerate(("tie_latitude", "tie_longitude")):
+        root[name].oindex[rows, :, :] = np.stack([g[k][np.ix_(li, pj)] for g in raw.values()]).astype("int32")
+
+
+def _raw_grids_from_source(granules: list[Granule], auth: Auth) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+    """Read raw int32 latitude/longitude of one granule per pass straight from the source files."""
+    registry = make_registry(auth)
+
+    def one(g: Granule):
+        store, path = registry.resolve(g.url)
+        with xr.open_dataset(EagerStoreReader(store, path), engine="h5netcdf", mask_and_scale=False) as ds:
+            return g.pass_number, (ds.latitude.values, ds.longitude.values)
+
+    with ThreadPoolExecutor(4) as ex:
+        return dict(ex.map(one, granules))
+
+
+def write_tie_points(repo_path: str, stride: int = TIE_LINE_STRIDE,
+                     pixels: tuple[int, ...] = TIE_PIXELS, overwrite: bool = False) -> str | None:
+    """Backfill tie points for every pass with a granule, reading the grids through the cube.
+
+    `update` keeps tie points current on its own; this is for existing cubes or a new stride.
+    Each pass costs one full read of its latitude and longitude, once.
+    """
+    auth = login()
+    src = zarr.open_group(open_repo(repo_path, auth).readonly_session("main").store, mode="r")
+    repo = icechunk.Repository.open(icechunk.local_filesystem_storage(str(repo_path)))
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="r+")
+    li = tie_line_index(root["latitude"].shape[1], stride)
+    _ensure_tie_arrays(root, li, np.asarray(pixels), overwrite)
+    present = root["granule_present"][:].any(axis=0)
+    todo = _tie_todo(root, root["pass_number"][:][present])
+    labels = root["pass_number"][:]
+    raw = {}
+    for p in todo:
+        k = int(np.nonzero(labels == p)[0][0])
+        raw[p] = (src["latitude"][k], src["longitude"][k])   # one chunk each, raw int32
+    _store_tie_points(root, raw)
+    if not session.has_uncommitted_changes:
+        print("tie points up to date")
+        return None
+    msg = f"tie points: {len(todo)} passes (every {stride} lines, pixels {list(map(int, pixels))})"
+    print(msg)
     return session.commit(msg)
 
 
@@ -515,10 +635,14 @@ if __name__ == "__main__":
     u = sub.add_parser("update", help="add granules to an existing cube")
     u.add_argument("--cycles", required=True)
     u.add_argument("--passes", default=f"1-{N_PASSES}")
-    for p in (b, u):
+    t = sub.add_parser("tie-points", help="backfill swath-grid tie points for passes that lack them")
+    t.add_argument("--overwrite", action="store_true", help="rewrite the tie arrays for every pass")
+    for p in (b, u, t):
         p.add_argument("--repo", default="data/swot_expert_d_cube.icechunk")
     a = ap.parse_args()
-    if a.cmd == "build":
+    if a.cmd == "tie-points":
+        print("commit:", write_tie_points(a.repo, overwrite=a.overwrite))
+    elif a.cmd == "build":
         drop = {tuple(map(int, s.split(":"))) for s in a.drop.split(",") if s}
         build(a.repo, _parse_range(a.cycles), _parse_range(a.passes), drop, a.overwrite)
     else:
